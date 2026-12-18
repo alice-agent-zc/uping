@@ -19,9 +19,6 @@
 //! per_ip_conns_per_sec = 100           # new TCP connections/sec per client IP
 //! max_body_bytes       = 10485760      # largest request body (0 = unlimited)
 //!
-//! [tls]
-//! fallback_cert = true                 # listener-wide, not per domain
-//!
 //! [health]
 //! interval_ms = 5000                   # 0 disables the active probe
 //! timeout_ms  = 2000
@@ -29,7 +26,8 @@
 //!
 //! [acme]
 //! email             = "ops@rao-nagos.pf"
-//! cert_dir          = "cert"           # <config dir>/cert/<domain>/
+//! cert_dir          = "/var/lib/uping/certs"   # <cert_dir>/<domain>/
+//! key_type          = "p384"           # p384 | rsa3072
 //! renew_before_days = 30               # clamped to 1..=89
 //!
 //! # Optional: uping's own CA. `keys = "internal"` selects it. No ACME server,
@@ -37,9 +35,9 @@
 //! # for `domain` and its subdomains only.
 //! [internal]
 //! domain      = "internal.rao-nagos.pf"  # the only zone this CA signs
-//! ca_dir      = "cert/internal/ca"     # root.crt (public) + root.key (0600)
-//! cert_dir    = "cert/internal"        # <cert_dir>/<domain>/{fullchain,privkey}.pem
-//! key_type    = "ed25519"              # ed25519 | p256 | rsa2048
+//! ca_dir      = "/var/lib/uping/certs/internal/ca"   # root.crt + root.key (0600)
+//! cert_dir    = "/var/lib/uping/certs/internal"      # <cert_dir>/<domain>/...
+//! key_type    = "p384"                 # p384 (default) | p256 | rsa2048 | ed25519
 //! serve_root  = "https://internal.rao-nagos.pf:9000"  # serves /root.crt; empty = off
 //!
 //! [[server]]
@@ -618,30 +616,14 @@ fn default_max_body_bytes() -> usize {
 }
 
 /// TLS behaviour.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// There is deliberately no `fallback_cert` any more (removed in v0.5.0): a
+/// handshake whose SNI matches no `[[server]]` fails. Serving a certificate
+/// for a name the operator never configured, then routing by the `Host`
+/// header, let one domain's content answer under another domain's certificate.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Tls {
-    /// When a client sends no SNI, or an SNI that matches no `[[server]]`, serve
-    /// the first configured certificate instead of failing the handshake.
-    ///
-    /// This is what keeps internet-wide scanners from filling the log with
-    /// `no certificate available for SNI` errors. Set to `false` for strict
-    /// behaviour: an unmatched SNI then fails the handshake outright.
-    #[serde(default = "default_true")]
-    pub fallback_cert: bool,
-}
-
-impl Default for Tls {
-    fn default() -> Self {
-        Tls {
-            fallback_cert: default_true(),
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
+pub struct Tls {}
 
 /// How a domain's certificate is obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -701,9 +683,16 @@ pub struct Acme {
 
     /// Where generated certificates live, relative to the config file (or
     /// absolute). One subdirectory per domain:
-    /// `<cert_dir>/<domain>/{fullchain,privkey}.pem`. Default `cert`.
+    /// `<cert_dir>/<domain>/{fullchain,privkey}.pem`. Default
+    /// `/var/lib/uping/certs`.
     #[serde(default = "default_cert_dir")]
     pub cert_dir: String,
+
+    /// Key algorithm of the leaf requested from the ACME server. `p384`
+    /// (default) or `rsa3072`. A certificate already on disk keeps its key
+    /// until it is due for renewal.
+    #[serde(default)]
+    pub key_type: AcmeKeyKind,
 
     /// Renew when the certificate has fewer than this many days left. Clamped
     /// to `1..=89` (Let's Encrypt certificates live 90 days).
@@ -711,18 +700,41 @@ pub struct Acme {
     pub renew_before_days: u64,
 }
 
-/// Which key algorithm the local CA uses for the root and the leaves.
+/// Which key algorithm the local CA uses for the root, the intermediate and
+/// the leaves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyKind {
-    /// Ed25519: small, fast, no parameters, and every current TLS stack
-    /// supports it. The default.
+    /// ECDSA P-384 with SHA-384. The default since v0.5.0: it is the curve the
+    /// NSA's December 2026 inventory (P-384/P-521 only) and Chrome's P-256 CA
+    /// distrust both point at, and every current client supports it.
     #[default]
-    Ed25519,
-    /// ECDSA P-256: wider legacy support than Ed25519 on old stacks.
+    P384,
+    /// ECDSA P-256: the curve the December 2026 advisories single out. Kept for
+    /// clients that cannot do P-384, and for CAs already created with it.
     P256,
-    /// RSA-2048: only for clients that cannot do either of the above.
+    /// RSA-2048: below the CNSA baseline (3072+). Kept for legacy clients.
     Rsa2048,
+    /// Ed25519: small and fast, but EdDSA is on the NSA inventory list and
+    /// some older clients refuse it. Kept for CAs already created with it.
+    Ed25519,
+}
+
+impl KeyKind {
+    /// Is this key algorithm one the December 2026 advisories warn about?
+    pub fn is_legacy(self) -> bool {
+        !matches!(self, KeyKind::P384)
+    }
+
+    /// The name used in the config file and in messages.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyKind::P384 => "p384",
+            KeyKind::P256 => "p256",
+            KeyKind::Rsa2048 => "rsa2048",
+            KeyKind::Ed25519 => "ed25519",
+        }
+    }
 }
 
 /// uping's own certificate authority (`keys = "internal"`).
@@ -836,11 +848,11 @@ impl Default for Internal {
 }
 
 fn default_internal_ca_dir() -> String {
-    "cert/internal/ca".to_string()
+    "/var/lib/uping/certs/internal/ca".to_string()
 }
 
 fn default_internal_cert_dir() -> String {
-    "cert/internal".to_string()
+    "/var/lib/uping/certs/internal".to_string()
 }
 
 fn default_internal_ca_days() -> u64 {
@@ -867,6 +879,7 @@ impl Default for Acme {
             directory: String::new(),
             ca_bundle: String::new(),
             cert_dir: default_cert_dir(),
+            key_type: AcmeKeyKind::default(),
             renew_before_days: default_renew_before_days(),
         }
     }
@@ -909,8 +922,23 @@ impl Acme {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_cert_dir() -> String {
-    "cert".to_string()
+    "/var/lib/uping/certs".to_string()
+}
+
+/// Key algorithm of an ACME leaf. P-384 since v0.5.0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AcmeKeyKind {
+    /// ECDSA P-384 with SHA-384. The default.
+    #[default]
+    P384,
+    /// RSA-3072, for the rare client that cannot do P-384.
+    Rsa3072,
 }
 
 fn default_renew_before_days() -> u64 {
@@ -2467,16 +2495,12 @@ upstream = "127.0.0.1:8080"
     }
 
     #[test]
-    fn tls_fallback_is_on_by_default_and_can_be_disabled() {
-        let path = write_temp("tls-default.toml", MINIMAL);
-        assert!(Config::load(&path).unwrap().tls.fallback_cert);
-        let _ = std::fs::remove_file(path);
-
+    fn fallback_cert_was_removed_and_is_refused() {
         let path = write_temp(
-            "tls-off.toml",
-            &format!("[tls]\nfallback_cert = false\n{MINIMAL}"),
+            "tls-fallback.toml",
+            &format!("[tls]\nfallback_cert = true\n{MINIMAL}"),
         );
-        assert!(!Config::load(&path).unwrap().tls.fallback_cert);
+        assert!(Config::load(&path).is_err());
         let _ = std::fs::remove_file(path);
     }
 
@@ -3200,8 +3224,14 @@ upstream = "127.0.0.1:8080"
 
         assert_eq!(s.key_mode(), KeyMode::Auto);
         let (cert, key) = cfg.key_paths(s);
-        assert!(cert.ends_with("cert/auto.local/fullchain.pem"), "{cert:?}");
-        assert!(key.ends_with("cert/auto.local/privkey.pem"), "{key:?}");
+        assert!(
+            cert.ends_with("/var/lib/uping/certs/auto.local/fullchain.pem"),
+            "{cert:?}"
+        );
+        assert!(
+            key.ends_with("/var/lib/uping/certs/auto.local/privkey.pem"),
+            "{key:?}"
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -3273,10 +3303,10 @@ upstream = "127.0.0.1:8080"
     }
 
     #[test]
-    fn the_certificate_directory_defaults_beside_the_config() {
+    fn the_certificate_directory_defaults_under_var() {
         let path = write_temp("cert-dir.toml", AUTO_SERVER);
         let cfg = Config::load(&path).unwrap();
-        assert_eq!(cfg.cert_dir(), std::env::temp_dir().join("cert"));
+        assert_eq!(cfg.cert_dir(), std::path::Path::new("/var/lib/uping/certs"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -3711,22 +3741,25 @@ upstream = "127.0.0.1:8080"
         );
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.servers[0].key_mode(), KeyMode::Internal);
-        assert_eq!(cfg.internal.key_type, KeyKind::Ed25519);
+        assert_eq!(cfg.internal.key_type, KeyKind::P384);
         assert_eq!(cfg.internal.leaf_days, 397);
         assert_eq!(cfg.internal.renew_before_days, 30);
         let (cert, key) = cfg.key_paths(&cfg.servers[0]);
         assert!(
-            cert.ends_with("cert/internal/app.internal.test/fullchain.pem"),
+            cert.ends_with("/var/lib/uping/certs/internal/app.internal.test/fullchain.pem"),
             "{cert:?}"
         );
         assert!(
-            key.ends_with("cert/internal/app.internal.test/privkey.pem"),
+            key.ends_with("/var/lib/uping/certs/internal/app.internal.test/privkey.pem"),
             "{key:?}"
         );
         let (root, root_key) = cfg.ca_paths();
-        assert!(root.ends_with("cert/internal/ca/root.crt"), "{root:?}");
         assert!(
-            root_key.ends_with("cert/internal/ca/root.key"),
+            root.ends_with("/var/lib/uping/certs/internal/ca/root.crt"),
+            "{root:?}"
+        );
+        assert!(
+            root_key.ends_with("/var/lib/uping/certs/internal/ca/root.key"),
             "{root_key:?}"
         );
         let _ = std::fs::remove_file(path);
@@ -4088,9 +4121,8 @@ upstream = "127.0.0.1:8080"
         for needle in [
             "per_ip_rps = 300",
             "max_body_bytes = 10485760",
-            "fallback_cert = true",
             "interval_ms = 5000",
-            "key_type = \"ed25519\"",
+            "key_type = \"p384\"",
             "renew_before_days = 30",
             "upstream_verify = true",
         ] {

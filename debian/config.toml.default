@@ -17,11 +17,11 @@ ipv4  = "127.0.0.1"
 http  = 8080
 https = 8443
 
-# uping's own CA. Clients install /var/lib/uping/internal/ca/root.crt once.
+# uping's own CA. Clients install /var/lib/uping/certs/internal/ca/root.crt once.
 [internal]
 domain   = "localhost"
-ca_dir   = "/var/lib/uping/internal/ca"
-cert_dir = "/var/lib/uping/internal"
+ca_dir   = "/var/lib/uping/certs/internal/ca"
+cert_dir = "/var/lib/uping/certs/internal"
 
 [[server]]
 domain     = "localhost"

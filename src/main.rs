@@ -127,6 +127,22 @@ fn run_dump_config(path: &str) -> ! {
     }
 }
 
+/// The December 2026 advisories (NSA inventory and Chrome's P-256 CA distrust)
+/// treat 256-bit curves, EdDSA and RSA-2048 as legacy. A config that still asks
+/// for one keeps working, but says so once at startup and in `--check`.
+fn legacy_warnings(cfg: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    if cfg.internal.key_type.is_legacy() {
+        out.push(format!(
+            "internal CA: [internal] key_type = `{}` is on the legacy list \
+             (NSA, December 2026: P-384/P-521 only; `p384` is the default). \
+             Existing keys are never replaced: rotate `ca_dir` to move to a new CA.",
+            cfg.internal.key_type.as_str()
+        ));
+    }
+    out
+}
+
 fn dump_config(path: &str) -> Result<(String, Vec<String>)> {
     let loaded = Config::load_lenient(path)
         .with_context(|| format!("loading configuration from `{path}`"))?;
@@ -199,6 +215,10 @@ fn check_config(path: &str) -> Result<String> {
             .len()
     };
 
+    for warning in legacy_warnings(&cfg) {
+        eprintln!("warning: {warning}");
+    }
+
     let routes = RouteTable::from_config(&cfg)?.route_count();
     Ok(format!(
         "ok: {} [[server]], {} [[stream]], {routes} route(s), {pending} certificate(s) to obtain · {path}",
@@ -228,6 +248,9 @@ fn main() -> Result<()> {
         warn!("config: {warning}");
     }
     let cfg = loaded.config;
+    for warning in legacy_warnings(&cfg) {
+        warn!("{warning}");
+    }
 
     // domain -> targets; the outer lock lets a reload swap the whole table.
     let live_routes = Arc::new(RwLock::new(Arc::new(RouteTable::from_config(&cfg)?)));
@@ -261,6 +284,19 @@ fn main() -> Result<()> {
     let (resolver, pending) = SniResolver::from_config_lossy(&cfg);
     let challenges = ChallengeStore::new();
     let certs = Arc::new(CertManager::new(&cfg, resolver.clone(), challenges.clone()));
+    if let Some(on_disk) = certs.internal_handle().root_key_kind() {
+        if on_disk != cfg.internal.key_type {
+            let (ca_cert, _) = cfg.ca_paths();
+            warn!(
+                "internal CA: `{}` on disk is a {} CA, but [internal] key_type is \
+                 `{}`; the existing CA is kept as is (move `ca_dir` aside to rotate, \
+                 clients will then have to trust the new root)",
+                ca_cert.display(),
+                on_disk.as_str(),
+                cfg.internal.key_type.as_str()
+            );
+        }
+    }
     // The renewal thread and the reload thread share this list: a domain added
     // by a SIGHUP must still get its hourly renewal check.
     let renewal_servers = Arc::new(RwLock::new(cfg.servers.clone()));
@@ -501,9 +537,7 @@ fn main() -> Result<()> {
         0 => warn!("request body size limiting is disabled (max_body_bytes = 0)"),
         n => info!("limits: request bodies capped at {n} bytes"),
     }
-    if !cfg.tls.fallback_cert {
-        info!("TLS: no fallback certificate; unknown or missing SNI will fail the handshake");
-    }
+    info!("TLS: an unknown or missing SNI fails the handshake");
 
     let privileged_http = !cfg.servers.is_empty()
         && cfg

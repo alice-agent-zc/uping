@@ -10,7 +10,7 @@
 
 or, with the package already in hand:
 
-    sudo dpkg -i uping_0.4.0-1_amd64.deb
+    sudo dpkg -i uping_0.5.0-1_amd64.deb
 
 That is the whole install. The post-installation script:
 
@@ -27,7 +27,7 @@ upstream is configured. Check it:
 
     man uping
     systemctl status uping
-    curl -sS --cacert /var/lib/uping/internal/ca/root.crt \
+    curl -sS --cacert /var/lib/uping/certs/internal/ca/root.crt \
       -o /dev/null -w '%{http_code}\n' https://localhost:8443/
 
 ## Moving to your domains
@@ -52,8 +52,8 @@ The local CA signs one zone, `[internal] domain`, and nothing outside it:
 
     [internal]
     domain     = "internal.rao-nagos.pf"       # the only zone it signs
-    ca_dir     = "/var/lib/uping/internal/ca"   # root + intermediate pairs
-    cert_dir   = "/var/lib/uping/internal"      # leaves, each with its chain
+    ca_dir     = "/var/lib/uping/certs/internal/ca"   # root + intermediate pairs
+    cert_dir   = "/var/lib/uping/certs/internal"      # leaves, each with its chain
     serve_root = "https://internal.rao-nagos.pf:9000"
 
 The root signs an intermediate, the intermediate signs the leaves; clients

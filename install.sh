@@ -2,7 +2,7 @@
 # uping installer: fetch the published Debian package, verify it, install it.
 #
 #   curl -fsSL https://raw.githubusercontent.com/raonagos/uping/main/install.sh | sudo sh
-#   curl -fsSL .../install.sh | sudo sh -s -- --version v0.4.0
+#   curl -fsSL .../install.sh | sudo sh -s -- --version v0.5.0
 #
 # It is non-interactive by design: when it arrives on a pipe, stdin is the
 # script itself, so nothing may prompt. The package's postinst does the rest
@@ -21,7 +21,7 @@ usage() {
     cat <<'USAGE'
 usage: install.sh [--version TAG]
 
-  --version TAG  install the package published for TAG (e.g. v0.4.0)
+  --version TAG  install the package published for TAG (e.g. v0.5.0)
                  instead of the latest release.
   -h, --help     this text.
 
@@ -37,7 +37,7 @@ die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
     case $1 in
         --version)
-            [ $# -ge 2 ] || die "--version needs a tag (e.g. v0.4.0)"
+            [ $# -ge 2 ] || die "--version needs a tag (e.g. v0.5.0)"
             VERSION=$2
             shift 2
             ;;

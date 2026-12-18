@@ -453,9 +453,11 @@ fn a_rejected_order_does_not_stop_the_process() {
             "[listen]\nipv4 = \"127.0.0.1\"\nhttp = {http}\nhttps = {https}\n\
              [acme]\ndirectory = \"https://localhost:{}/directory\"\n\
              ca_bundle = \"{}\"\nemail = \"ops@acme.local\"\n\
+             cert_dir = \"{}/cert\"\n\
              [[server]]\ndomain = \"acme.local\"\nupstream = \"127.0.0.1:9\"\n",
             ca.addr.port(),
-            ca_path.display()
+            ca_path.display(),
+            dir.display()
         ),
     )
     .unwrap();
@@ -550,9 +552,11 @@ fn a_first_start_requests_and_stores_a_certificate() {
             "[listen]\nipv4 = \"127.0.0.1\"\nhttp = {http}\nhttps = {https}\n\
              [acme]\ndirectory = \"https://localhost:{}/directory\"\n\
              ca_bundle = \"{}\"\nemail = \"ops@acme.local\"\n\
+             cert_dir = \"{}/cert\"\n\
              [[server]]\ndomain = \"acme.local\"\nupstream = \"127.0.0.1:9\"\n",
             ca.addr.port(),
-            ca_path.display()
+            ca_path.display(),
+            dir.display()
         ),
     )
     .unwrap();

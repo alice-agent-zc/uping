@@ -36,7 +36,6 @@ fn config(dir: &Path, http: u16, https: u16, backend: u16) -> String {
     let key = dir.join("private.local.key");
     format!(
         "[listen]\nipv4 = \"127.0.0.1\"\nhttp = {http}\nhttps = {https}\n\
-         [tls]\nfallback_cert = true\n\
          [[server]]\ndomain = \"public.local\"\nkeys = \"manual\"\n\
          pub_key = \"{}\"\npriv_key = \"{}\"\nupstream = \"127.0.0.1:{backend}\"\n\
          [[server]]\ndomain = \"private.local\"\nkeys = \"manual\"\n\

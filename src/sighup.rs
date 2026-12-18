@@ -5,7 +5,6 @@
 //!
 //! * domains, upstreams, static roots, indexes, `routes = [...]`
 //! * request rate, connection rate and body-size limits (counters are kept)
-//! * `[tls] fallback_cert`
 //! * manual certificates and existing `auto` ones (a new `auto` domain is
 //!   requested in the background through the already-running HTTP listener)
 //! * which domains each already-bound HTTPS listener may answer

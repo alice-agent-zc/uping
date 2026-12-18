@@ -145,6 +145,24 @@ fn a_local_leaf_is_trusted_by_its_root_and_a_broken_server_is_only_a_warning() {
     let chain = std::fs::read_to_string(leaf_dir.join("fullchain.pem")).unwrap();
     assert_eq!(chain.matches("BEGIN CERTIFICATE").count(), 2, "{chain}");
 
+    // The default key type is P-384, signed with SHA-384.
+    let text = Command::new("openssl")
+        .args([
+            "x509",
+            "-noout",
+            "-text",
+            "-in",
+            &leaf_dir.join("fullchain.pem").display().to_string(),
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    assert!(text.contains("secp384r1"), "leaf is not P-384:\n{text}");
+    assert!(
+        text.contains("ecdsa-with-SHA384"),
+        "leaf is not signed with SHA-384:\n{text}"
+    );
+
     // A client that trusts only root.crt accepts the chain, and the leaf shows
     // the configured identity.
     let (status, text) = curl_with_root(https, "app.localhost", "/", &ca_cert);

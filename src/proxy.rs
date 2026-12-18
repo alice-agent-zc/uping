@@ -22,6 +22,7 @@ use crate::config::{EffectiveHealth, Limits, UpstreamTls};
 use crate::health::HealthTracker;
 use crate::limits::RequestLimiter;
 use crate::static_files::{self, StaticSite};
+use crate::tls::Sni;
 
 /// How long an idle HTTP/1.1 connection is kept for the next request.
 /// Pingora has no global default for this; 75 s matches nginx's default.
@@ -533,6 +534,97 @@ async fn respond_unavailable(session: &mut Session) -> Result<()> {
     Ok(())
 }
 
+/// The page a request gets when its `Host` names a domain that is not served
+/// on this connection. Static on purpose: no host, no upstream, nothing a
+/// client could reflect back.
+const MISDIRECTED_PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Not served here</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center;
+      background: #0f1115; color: #e8eaf0;
+      font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    main { max-width: 34rem; padding: 2.5rem 1.5rem; text-align: center; }
+    .badge {
+      display: inline-block; margin-bottom: 1.25rem; padding: .25rem .75rem;
+      border: 1px solid #3a4150; border-radius: 999px;
+      color: #9aa4b8; font-size: .8rem; letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+    h1 { margin: 0 0 .75rem; font-size: 1.6rem; font-weight: 600; }
+    p { margin: 0; color: #9aa4b8; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="badge">421 Misdirected Request</div>
+    <h1>This name is not served here</h1>
+    <p>The request names a site that this connection does not answer for.</p>
+  </main>
+</body>
+</html>
+"#;
+
+/// The page a request for a domain that is not configured gets.
+const NOT_FOUND_PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Not found</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center;
+      background: #0f1115; color: #e8eaf0;
+      font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    main { max-width: 34rem; padding: 2.5rem 1.5rem; text-align: center; }
+    .badge {
+      display: inline-block; margin-bottom: 1.25rem; padding: .25rem .75rem;
+      border: 1px solid #3a4150; border-radius: 999px;
+      color: #9aa4b8; font-size: .8rem; letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+    h1 { margin: 0 0 .75rem; font-size: 1.6rem; font-weight: 600; }
+    p { margin: 0; color: #9aa4b8; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="badge">404 Not Found</div>
+    <h1>No such site</h1>
+    <p>This address does not serve the name in the request.</p>
+  </main>
+</body>
+</html>
+"#;
+
+/// Write one of the static pages above, honouring `HEAD` like the rest of the
+/// proxy. The body never interpolates request data, and the connection is
+/// closed afterwards.
+async fn respond_page(session: &mut Session, status: u16, page: &'static str) -> Result<()> {
+    let head = session.req_header().method == http::Method::HEAD;
+    let mut resp = ResponseHeader::build(status, Some(4))?;
+    resp.insert_header("Content-Type", "text/html; charset=utf-8")?;
+    resp.insert_header("Content-Length", page.len().to_string())?;
+    resp.insert_header("Cache-Control", "no-store")?;
+    resp.insert_header("Connection", "close")?;
+    session.write_response_header(Box::new(resp), head).await?;
+    if !head {
+        session
+            .write_response_body(Some(Bytes::from_static(page.as_bytes())), true)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Terminates TLS and forwards to the upstream of the matching domain and path.
 pub struct HttpsProxy {
     /// Swapped whole on a reload; readers clone the current `Arc`.
@@ -601,9 +693,25 @@ impl ProxyHttp for HttpsProxy {
                 return Ok(true);
             }
         }
+        // The certificate was chosen from the SNI, and the route comes from
+        // the `Host` header: they must name the same domain. Without this,
+        // SNI=A + `Host: B` would answer B's content under A's certificate.
+        let sni = session
+            .digest()
+            .and_then(|d| d.ssl_digest.as_ref())
+            .and_then(|ssl| ssl.extension.get::<Sni>())
+            .map(|sni| sni.0.clone());
+        if let Some(sni) = sni.as_deref() {
+            if !host.eq_ignore_ascii_case(sni) {
+                debug!("host `{host}` does not match TLS SNI `{sni}`, answering 421");
+                respond_page(session, 421, MISDIRECTED_PAGE).await?;
+                return Ok(true);
+            }
+        }
+
         let Some(site) = site else {
             debug!("no [[server]] entry for host `{host}`, answering 404");
-            session.respond_error(404).await?;
+            respond_page(session, 404, NOT_FOUND_PAGE).await?;
             return Ok(true);
         };
 
@@ -615,7 +723,7 @@ impl ProxyHttp for HttpsProxy {
         };
         if !permitted {
             debug!("host `{host}` is not served by this listener, answering 421");
-            session.respond_error(421).await?;
+            respond_page(session, 421, MISDIRECTED_PAGE).await?;
             return Ok(true);
         }
 
@@ -831,7 +939,7 @@ impl ProxyHttp for RedirectProxy {
         };
         if disabled {
             debug!("no HTTP vhost for `{host}` (`serve_http = false`), answering 404");
-            session.respond_error(404).await?;
+            respond_page(session, 404, NOT_FOUND_PAGE).await?;
             return Ok(true);
         }
 

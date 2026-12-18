@@ -6,12 +6,15 @@ external daemon — and it is done. It also serves a directory without a backend
 works over IPv4 and IPv6, and applies a new config on `SIGHUP` without a
 restart.
 
-## Status — v0.4.0
+## Status — v0.5.0
 
 - ✅ HTTPS reverse proxy with SNI, one certificate per domain
 - ✅ Let's Encrypt (`keys = "auto"`), and `keys = "internal"`: uping's own CA,
-  scoped to one zone, Ed25519 by default, root published over HTTPS at
-  `serve_root`
+  scoped to one zone, **P-384 and SHA-384 by default**, root published over
+  HTTPS at `serve_root`; ACME leaves are P-384 too
+- ✅ Hardened in v0.5.0 against the December 2026 advisories: P-384 default,
+  no SNI fallback certificate, and a `Host` that differs from the SNI is
+  answered `421` with a static page
 - ✅ Static files (`root`) and path routing (`routes = [...]`)
 - ✅ One `[listen]` for the host, plus per-domain `https_listen` / `https_listen6`
 - ✅ Private sites on a VPN address, `serve_http = false`, and `uping --dns-zone`
@@ -31,6 +34,27 @@ restart.
 Not here: changing listeners or `[[stream]]` without a restart, load balancing,
 upstream mutual TLS, DNS-01, and wildcard SANs (SNI resolution is exact).
 
+## Security notes (v0.5.0)
+
+The December 2026 advisories changed the defaults:
+
+- **P-384 with SHA-384** for the local CA (root, intermediate and leaves) and
+  for new ACME leaves; `p256`, `rsa2048` and `ed25519` are still accepted for
+  CAs and clients that need them, and a startup warning names them. Changing
+  `key_type` never replaces an existing CA — see `[internal]` below.
+- **No SNI fallback certificate.** A handshake with an absent or unknown SNI
+  fails, and a `Host` that differs from the SNI gets a static `421` page.
+- **Paths under `/var/lib/uping`** by default: `certs`, `certs/internal`,
+  `certs/internal/ca` and `sites` — the config in `/etc/uping` no longer makes
+  uping write next to itself.
+- **TLS key exchange**: nothing to configure. The bundled OpenSSL 3.6.3
+  negotiates TLS 1.3 with the hybrid `X25519MLKEM768` group by default (P-384
+  and P-521 are offered too), and TLS 1.2 stays available for older clients.
+  No advisory required TLS 1.3-only, so the minimum remains 1.2.
+
+Background: [NSA, 2 December 2026](https://labs.cloudsecurityalliance.org/research/csa-research-note-nsa-immediate-pqc-directive-private-disclo/)
+and [Chrome's P-256 CA distrust, 3 December 2026](https://labs.cloudsecurityalliance.org/research/csa-research-note-chrome-p256-ca-distrust-pki-dependency-202/).
+
 ## Inspecting the effective configuration
 
 `--dump-config` prints the TOML a start would actually use, every default
@@ -40,10 +64,9 @@ included:
 uping --dump-config /etc/uping/config.toml
 ```
 
-It is the fastest way to see what a valid file really means: `[tls]
-fallback_cert`, the `[health]` intervals, `[limits]` budgets, `[acme]
-renew_before_days`, the local CA's `intermediate_days`, and the key mode the
-server inferred.
+It is the fastest way to see what a valid file really means: the `[health]`
+intervals, `[limits]` budgets, `[acme]` and `[internal]` key types and
+renewal windows, the paths, and the key mode the server inferred.
 
 A start is deliberately lenient. A `[[server]]`, a route or a `[[stream]]` that
 cannot be used is skipped with a `warn` in the log and the rest serves: a
@@ -161,7 +184,7 @@ it with `apt` or `dpkg`:
 curl -fsSL https://raw.githubusercontent.com/raonagos/uping/main/install.sh | sudo sh
 ```
 
-Pin a release with `... | sudo sh -s -- --version v0.4.0`. It installs the same
+Pin a release with `... | sudo sh -s -- --version v0.5.0`. It installs the same
 package described below: the service user, `/var/lib/uping`, a loopback default
 configuration, `man uping`, and the unit.
 
@@ -199,7 +222,7 @@ by hand.
 ```sh
 man uping
 systemctl status uping
-sudo curl -sS --cacert /var/lib/uping/internal/ca/root.crt \
+sudo curl -sS --cacert /var/lib/uping/certs/internal/ca/root.crt \
   -o /dev/null -w '%{http_code}\n' https://localhost:8443/
 # 502 until you configure a real upstream — the TLS handshake is what works.
 ```
@@ -329,25 +352,20 @@ health = false          # resolve, but never preemptively answer 503
 
 Omitted fields keep the inherited value. A settings table re-enables the gate.
 
-### `[tls]` — listener-wide TLS behaviour
+### TLS and the SNI / `Host` binding
 
-| Field | Default | Meaning |
-|---|---|---|
-| `fallback_cert` | `true` | Use the first certificate when SNI is absent or unknown |
+There is no `[tls]` section any more. Since v0.5.0:
 
-```toml
-[tls]
-fallback_cert = true
-```
+- a handshake whose SNI is absent or names no `[[server]]` **fails**; the first
+  configured certificate is never served for another name;
+- the negotiated SNI is carried into the HTTP layer, and a request whose
+  `Host` differs from it is answered **`421 Misdirected Request`** with a
+  static page (`404` for a `Host` that is not configured at all).
 
-When a client opens TLS, it sends an SNI hostname (the site it wants). If SNI
-is absent (old client, raw-IP scanner) or unknown, there is no domain to choose
-a certificate for. `fallback_cert = true` presents the first configured
-server's certificate so the handshake completes; the HTTP layer then answers
-404/421. It does **not** make that certificate valid for the unknown name: a
-client that verifies the hostname still rejects it. `fallback_cert = false`
-fails the handshake instead. The setting is listener-wide because the decision
-happens before any domain exists.
+This is the fix for the v0.4 bug where `Host: B` on an `SNI=A` connection (or an
+unknown SNI with the old fallback) returned B's content under A's certificate.
+It also keeps the per-listener domain allowlist: a domain that lives on its
+own `https_listen` stays `421` on the other sockets.
 
 ### `[acme]` — public ACME / Let's Encrypt
 
@@ -357,7 +375,8 @@ happens before any domain exists.
 | `staging` | `false` | Use Let's Encrypt staging (untrusted test certs) |
 | `directory` | `""` | Custom ACME directory; empty means Let's Encrypt |
 | `ca_bundle` | `""` | PEM root for the ACME server; empty means system roots |
-| `cert_dir` | `"cert"` | `<cert_dir>/<domain>/{fullchain,privkey}.pem` |
+| `cert_dir` | `"/var/lib/uping/certs"` | `<cert_dir>/<domain>/{fullchain,privkey}.pem` |
+| `key_type` | `"p384"` | leaf key: `p384` or `rsa3072` |
 | `renew_before_days` | `30` | Renewal window, clamped to `1..=89` |
 
 `keys = "auto"` uses this profile. It uses **http-01**, so the domain must
@@ -386,8 +405,8 @@ listener without a restart. Nothing is fetched, so there is no http-01, no port
 | Field | Default | Meaning |
 |---|---|---|
 | `domain` | `""` | the only zone this CA signs; required by any `keys = "internal"` |
-| `ca_dir` | `"cert/internal/ca"` | root and intermediate pairs |
-| `cert_dir` | `"cert/internal"` | `<cert_dir>/<domain>/{fullchain,privkey}.pem` |
+| `ca_dir` | `"/var/lib/uping/certs/internal/ca"` | root and intermediate pairs |
+| `cert_dir` | `"/var/lib/uping/certs/internal"` | `<cert_dir>/<domain>/{fullchain,privkey}.pem` |
 | `common_name` | `""` | root subject CN; empty derives `uping <zone> Root CA` |
 | `organization` | `""` | subject O |
 | `organizational_unit` | `""` | subject OU |
@@ -399,7 +418,7 @@ listener without a restart. Nothing is fetched, so there is no http-01, no port
 | `intermediate_days` | `1825` | intermediate lifetime, clamped to `1..=ca_days` |
 | `leaf_days` | `397` | leaf lifetime, clamped to `1..=825` |
 | `renew_before_days` | `30` | renew a leaf with fewer days left |
-| `key_type` | `"ed25519"` | `ed25519`, `p256` or `rsa2048` |
+| `key_type` | `"p384"` | `p384` (default), `p256`, `rsa2048` or `ed25519` |
 | `serve_root` | `""` | HTTPS URL publishing `/root.crt`; empty means off |
 
 The package configuration uses the standard paths:
@@ -407,8 +426,8 @@ The package configuration uses the standard paths:
 ```toml
 [internal]
 domain     = "internal.rao-nagos.pf"
-ca_dir     = "/var/lib/uping/internal/ca"
-cert_dir   = "/var/lib/uping/internal"
+ca_dir     = "/var/lib/uping/certs/internal/ca"
+cert_dir   = "/var/lib/uping/certs/internal"
 serve_root = "https://internal.rao-nagos.pf:9000"
 
 [[server]]
@@ -447,13 +466,19 @@ The files use the ACME names, in their own subtree, so nothing an ACME run
 already wrote is read or overwritten:
 
 ```text
-/var/lib/uping/internal/ca/root.crt                              0644  <- clients
-/var/lib/uping/internal/ca/root.key                              0600  optional
-/var/lib/uping/internal/ca/intermediate.crt                      0644
-/var/lib/uping/internal/ca/intermediate.key                      0600
-/var/lib/uping/internal/dsh.internal.rao-nagos.pf/fullchain.pem        leaf + CA
-/var/lib/uping/internal/dsh.internal.rao-nagos.pf/privkey.pem    0600
+/var/lib/uping/certs/internal/ca/root.crt                         0644  <- clients
+/var/lib/uping/certs/internal/ca/root.key                         0600  optional
+/var/lib/uping/certs/internal/ca/intermediate.crt                 0644
+/var/lib/uping/certs/internal/ca/intermediate.key                 0600
+/var/lib/uping/certs/internal/dsh.internal.rao-nagos.pf/fullchain.pem   leaf + CA
+/var/lib/uping/certs/internal/dsh.internal.rao-nagos.pf/privkey.pem    0600
 ```
+
+Changing `[internal] key_type` never rewrites an existing CA: the root and the
+intermediate on disk keep their algorithm (a warning names the mismatch), and
+only leaves issued afterwards use the new type. To move an existing CA to
+P-384, stop uping, move `ca_dir` aside, start again — a new root is created —
+and install the new `root.crt` on every client.
 
 The root is created once and never regenerated behind your back. Once the
 intermediate exists, `root.key` can be moved offline: leaf renewals only need
@@ -487,8 +512,8 @@ and skipped, and every other listener keeps running.
 
 No external tool, no daemon, no package to install. uping calls the **OpenSSL
 library it already links for TLS**, through the `openssl` Rust crate: the same
-process generates the key pair (`PKey::generate_ed25519`, or EC/RSA according to
-`key_type`), builds the X.509 structures (subject, SANs, basic constraints, key
+process generates the key pair (P-384 with SHA-384 by default, or P-256,
+RSA-2048 or Ed25519 according to `key_type`), builds the X.509 structures (subject, SANs, basic constraints, key
 usage, `serverAuth` EKU), signs them and writes the PEM files. Nothing is
 shelled out — there is no call to the `openssl` command, to `step`, to `certbot`
 or to any CA.

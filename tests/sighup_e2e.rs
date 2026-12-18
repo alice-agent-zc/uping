@@ -28,7 +28,6 @@ fn config(
 ) -> String {
     format!(
         "[listen]\nipv4 = \"127.0.0.1\"\nhttp = {http}\nhttps = {https}\n\
-         [tls]\nfallback_cert = true\n\
          [[server]]\ndomain = \"reload.local\"\nkeys = \"manual\"\n\
          pub_key = \"{}\"\npriv_key = \"{}\"\nroot = \"{}\"\n",
         cert.display(),

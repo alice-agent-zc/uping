@@ -1,4 +1,4 @@
-# uping v0.4.0 — configuration reference
+# uping v0.5.0 — configuration reference
 #
 # This is the template shipped as /usr/share/uping/config.toml.example. The
 # package installs a working loopback default at /etc/uping/config.toml; start
@@ -29,7 +29,8 @@ https = 443
 # to resolve publicly and port 80 to be reachable.
 [acme]
 email             = "ops@rao-nagos.pf"
-cert_dir          = "/var/lib/uping/cert"
+cert_dir          = "/var/lib/uping/certs"
+key_type          = "p384"        # p384 (default) | rsa3072
 renew_before_days = 30
 # staging   = false
 # directory = ""                    # another public ACME directory URL
@@ -40,8 +41,8 @@ renew_before_days = 30
 # must be that name or a subdomain of it.
 [internal]
 domain      = "internal.rao-nagos.pf"
-ca_dir      = "/var/lib/uping/internal/ca"
-cert_dir    = "/var/lib/uping/internal"
+ca_dir      = "/var/lib/uping/certs/internal/ca"
+cert_dir    = "/var/lib/uping/certs/internal"
 ca_days     = 3650                # root lifetime
 intermediate_days = 1825          # intermediate that signs the leaves
 leaf_days   = 397                 # 398 is the Apple/Safari ceiling
@@ -57,7 +58,7 @@ leaf_days   = 397                 # 398 is the Apple/Safari ceiling
 # locality            = "Papeete"
 # email               = "ops@rao-nagos.pf"
 renew_before_days = 30
-key_type    = "ed25519"           # ed25519 | p256 | rsa2048
+key_type    = "p384"              # p384 (default) | p256 | rsa2048 | ed25519
 # The root is downloadable at https://internal.rao-nagos.pf:9000/root.crt.
 # The endpoint is a name inside the zone, so it presents a certificate from
 # this same CA; the first fetch needs `curl -k`.
@@ -73,8 +74,9 @@ interval_ms = 5000                # 0 disables the active probe
 timeout_ms  = 2000
 failures    = 2
 
-[tls]
-fallback_cert = true              # answer missing/unknown SNI with the first cert
+# [tls] has no option any more: since v0.5.0 a handshake whose SNI matches no
+# [[server]] fails, and a request whose Host differs from the SNI is refused
+# with 421.
 
 # A public site: ACME issues and renews the certificate over http-01.
 [[server]]
@@ -89,7 +91,7 @@ upstream = "127.0.0.1:8080"
 # https_listen6 = "[2001:db8::10]:8443"
 # routes = [
 #   { path = "/mcp", upstream = "127.0.0.1:8081" },
-#   { path = "/assets", root = "/srv/www/assets", strip_prefix = true },
+#   { path = "/assets", root = "/var/lib/uping/sites/assets", strip_prefix = true },
 # ]
 
 # A private site on the VPN address, signed by the local CA. No http-01, so no
@@ -106,7 +108,7 @@ serve_http   = false
 # [[server]]
 # domain = "static.rao-nagos.pf"
 # keys   = "auto"
-# root   = "/srv/www"
+# root   = "/var/lib/uping/sites/static"
 # index  = "index.html"
 
 # Manual certificates: point at the two PEM files and renew them yourself.

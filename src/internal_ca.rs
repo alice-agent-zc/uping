@@ -83,6 +83,26 @@ pub struct LocalCa {
 }
 
 impl LocalCa {
+    /// The key algorithm of the root certificate already on disk, when there is
+    /// one. Used to warn when `[internal] key_type` changed: existing keys are
+    /// never replaced, so the warning is all the operator gets until they
+    /// rotate the CA on purpose.
+    pub fn root_key_kind(&self) -> Option<KeyKind> {
+        let pem = fs::read(&self.ca_cert).ok()?;
+        let cert = X509::from_pem(&pem).ok()?;
+        let key = cert.public_key().ok()?;
+        match key.id() {
+            openssl::pkey::Id::ED25519 => Some(KeyKind::Ed25519),
+            openssl::pkey::Id::EC => match key.ec_key().ok()?.group().curve_name()? {
+                Nid::X9_62_PRIME256V1 => Some(KeyKind::P256),
+                Nid::SECP384R1 => Some(KeyKind::P384),
+                _ => None,
+            },
+            openssl::pkey::Id::RSA => Some(KeyKind::Rsa2048),
+            _ => None,
+        }
+    }
+
     pub fn new(cfg: &Config, resolver: SniResolver) -> Self {
         let (ca_cert, ca_key) = cfg.ca_paths();
         let serve_root = if cfg.internal.serve_root.trim().is_empty() {
@@ -583,16 +603,24 @@ fn new_key(kind: KeyKind) -> Result<PKey<Private>> {
             let key = EcKey::generate(&group).context("generating a P-256 key")?;
             PKey::from_ec_key(key).context("wrapping the P-256 key")?
         }
+        KeyKind::P384 => {
+            let group =
+                EcGroup::from_curve_name(Nid::SECP384R1).context("selecting the P-384 curve")?;
+            let key = EcKey::generate(&group).context("generating a P-384 key")?;
+            PKey::from_ec_key(key).context("wrapping the P-384 key")?
+        }
         KeyKind::Rsa2048 => PKey::from_rsa(Rsa::generate(2048).context("generating an RSA key")?)
             .context("wrapping the RSA key")?,
     })
 }
 
 /// Ed25519 signs the message itself, so OpenSSL must be given a null digest for
-/// it; the other two algorithms use SHA-256.
+/// it. P-384 uses SHA-384 (CNSA 1.0 pairs P-384 with SHA-384); the other two
+/// algorithms use SHA-256.
 fn digest(kind: KeyKind) -> MessageDigest {
     match kind {
         KeyKind::Ed25519 => MessageDigest::null(),
+        KeyKind::P384 => MessageDigest::sha384(),
         KeyKind::P256 | KeyKind::Rsa2048 => MessageDigest::sha256(),
     }
 }
@@ -1028,13 +1056,13 @@ mod tests {
         cfg.internal.domain = "internal".to_string();
         cfg.internal.ca_dir = "ca".to_string();
         cfg.internal.cert_dir = "leaves".to_string();
-        let resolver = SniResolver::empty("", false);
+        let resolver = SniResolver::empty();
         (LocalCa::new(&cfg, resolver.clone()), resolver)
     }
 
     #[test]
-    fn the_default_is_ed25519() {
-        assert_eq!(KeyKind::default(), KeyKind::Ed25519);
+    fn the_default_is_p384() {
+        assert_eq!(KeyKind::default(), KeyKind::P384);
     }
 
     fn cn(cert: &X509) -> String {
@@ -1052,6 +1080,83 @@ mod tests {
             .entries_by_nid(nid)
             .next()
             .map(|e| e.data().to_string().unwrap())
+    }
+
+    #[test]
+    fn a_p384_ca_signs_with_sha384() {
+        let dir = std::env::temp_dir().join(format!("uping-ca-p384-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (local, _) = ca(&dir, KeyKind::P384);
+        local.ensure(&server("app.internal", &[])).unwrap();
+
+        let root = X509::from_pem(&local.root_pem().unwrap()).unwrap();
+        let root_key = root.public_key().unwrap();
+        assert_eq!(root_key.id(), openssl::pkey::Id::EC);
+        assert_eq!(
+            root_key.ec_key().unwrap().group().curve_name(),
+            Some(Nid::SECP384R1)
+        );
+        assert_eq!(
+            root.signature_algorithm().object().nid(),
+            Nid::ECDSA_WITH_SHA384
+        );
+
+        let intermediate_name = dir.join("ca").join("intermediate.crt");
+        let intermediate = X509::from_pem(&fs::read(&intermediate_name).unwrap()).unwrap();
+        assert_eq!(
+            intermediate
+                .public_key()
+                .unwrap()
+                .ec_key()
+                .unwrap()
+                .group()
+                .curve_name(),
+            Some(Nid::SECP384R1)
+        );
+        assert_eq!(
+            intermediate.signature_algorithm().object().nid(),
+            Nid::ECDSA_WITH_SHA384
+        );
+
+        let (cert_path, _) = local.leaf_paths(&server("app.internal", &[]));
+        let leaf = X509::stack_from_pem(&fs::read(&cert_path).unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            leaf.public_key()
+                .unwrap()
+                .ec_key()
+                .unwrap()
+                .group()
+                .curve_name(),
+            Some(Nid::SECP384R1)
+        );
+        assert_eq!(
+            leaf.signature_algorithm().object().nid(),
+            Nid::ECDSA_WITH_SHA384
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changing_the_key_type_never_replaces_the_existing_ca() {
+        let dir = std::env::temp_dir().join(format!("uping-ca-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let (first, _) = ca(&dir, KeyKind::Ed25519);
+        first.ensure(&server("app.internal", &[])).unwrap();
+        let before = first.root_pem().unwrap();
+
+        // Same directory, now configured for P-384: the root on disk wins.
+        let (second, _) = ca(&dir, KeyKind::P384);
+        second.ensure(&server("app.internal", &[])).unwrap();
+        assert_eq!(second.root_key_kind(), Some(KeyKind::Ed25519));
+        assert_eq!(
+            second.root_pem().unwrap(),
+            before,
+            "the root must not be regenerated when key_type changes"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1119,7 +1224,7 @@ mod tests {
         cfg.internal.locality = "Papeete".to_string();
         cfg.internal.email = "ops@rao-nagos.pf".to_string();
         cfg.internal.common_name = "rao-nagos internal Root CA".to_string();
-        let local = LocalCa::new(&cfg, SniResolver::empty("", false));
+        let local = LocalCa::new(&cfg, SniResolver::empty());
         local.ensure(&server("app.internal", &[])).unwrap();
 
         let root = X509::from_pem(&local.root_pem().unwrap()).unwrap();
@@ -1315,7 +1420,7 @@ mod tests {
         cfg.internal.domain = "localhost".to_string();
         cfg.internal.ca_dir = "ca".to_string();
         cfg.internal.cert_dir = "leaves".to_string();
-        let local = LocalCa::new(&cfg, SniResolver::empty("", false));
+        let local = LocalCa::new(&cfg, SniResolver::empty());
         local.ensure_named("localhost", &[]).unwrap();
 
         let (cert_path, key_path) = local.leaf_paths_for("localhost");
@@ -1400,14 +1505,14 @@ mod tests {
         cfg.internal.ca_dir = "ca".to_string();
         cfg.internal.cert_dir = "leaves".to_string();
         cfg.internal.serve_root = "https://internal.local:9000".to_string();
-        let local = LocalCa::new(&cfg, SniResolver::empty("", false));
+        let local = LocalCa::new(&cfg, SniResolver::empty());
         assert_eq!(
             local.serve_root.as_ref().map(|r| r.url()),
             Some("https://internal.local:9000".to_string())
         );
 
         cfg.internal.serve_root = "http://internal.local:9000".to_string();
-        let local = LocalCa::new(&cfg, SniResolver::empty("", false));
+        let local = LocalCa::new(&cfg, SniResolver::empty());
         assert!(local.serve_root.is_none(), "http must not be accepted");
         let _ = fs::remove_dir_all(&dir);
     }

@@ -43,7 +43,7 @@ if [ ! -e "$CONFIG" ]; then
 uping: installed a loopback-only default in /etc/uping/config.toml
   It answers 502 on https://localhost:8443 with a certificate from uping's own
   CA until you point the upstream at a real service. Check the TLS handshake:
-    curl -sS --cacert /var/lib/uping/internal/ca/root.crt \
+    curl -sS --cacert /var/lib/uping/certs/internal/ca/root.crt \
       -o /dev/null -w '%{http_code}\n' https://localhost:8443/
     man uping
   Then replace that file with your domains and run:

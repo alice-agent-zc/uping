@@ -8,17 +8,20 @@
 //! The listener starts with **no** certificate installed at all: whatever the
 //! callback leaves behind is the only cert OpenSSL can use. If we install
 //! nothing, the handshake dies with `no suitable signature algorithm` /
-//! `no shared cipher`. That matters in the real world: internet-wide scanners
-//! connect to port 443 by raw IP, and an IP literal is forbidden in SNI
-//! (RFC 6066), so every such probe arrives with an empty SNI. See
-//! [`crate::config::Tls::fallback_cert`] for how we keep that quiet.
+//! `no shared cipher`. That is the intended behaviour since v0.5.0: an empty or
+//! unknown SNI fails the handshake, because serving one domain's certificate
+//! for another name is exactly the confusion we refuse.
+//!
+//! The negotiated SNI is also carried into the HTTP layer: the handshake
+//! callback stores it in the session's `SslDigest` extension, and the proxy
+//! refuses a request whose `Host` differs from it (`421 Misdirected Request`).
 //!
 //! NOTE: dynamic certificate callbacks are only supported on the OpenSSL /
 //! BoringSSL backends. The rustls backend logs a warning and ignores them.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -37,6 +40,11 @@ struct CertKey {
     key: pkey::PKey<pkey::Private>,
 }
 
+/// The SNI a TLS connection negotiated, carried from the handshake into the
+/// HTTP layer through the session's `SslDigest` extension.
+#[derive(Debug, Clone)]
+pub struct Sni(pub String);
+
 /// Resolves a certificate from the client's SNI hostname.
 ///
 /// The map sits behind a lock because `keys = "auto"` replaces an entry when a
@@ -46,20 +54,14 @@ struct CertKey {
 pub struct SniResolver {
     /// Lowercased domain -> (cert, key).
     certs: Arc<RwLock<HashMap<String, Arc<CertKey>>>>,
-    /// Certificate used when SNI matches nothing (first configured domain).
-    default_domain: Arc<RwLock<String>>,
-    /// Serve `default_domain` when SNI is absent or unknown.
-    fallback: Arc<AtomicBool>,
 }
 
 impl SniResolver {
     /// An empty resolver. Fill it with [`SniResolver::load_files`] or
     /// [`SniResolver::install`].
-    pub fn empty(default_domain: impl Into<String>, fallback: bool) -> Self {
+    pub fn empty() -> Self {
         Self {
             certs: Arc::new(RwLock::new(HashMap::new())),
-            default_domain: Arc::new(RwLock::new(default_domain.into().to_ascii_lowercase())),
-            fallback: Arc::new(AtomicBool::new(fallback)),
         }
     }
 
@@ -70,12 +72,7 @@ impl SniResolver {
     /// This never touches the network and writes nothing, so it is also what
     /// `--check` and a reload candidate use.
     pub fn from_config(cfg: &Config) -> anyhow::Result<(Self, Vec<Server>)> {
-        let default_domain = cfg
-            .servers
-            .first()
-            .map(|s| s.domain.to_ascii_lowercase())
-            .unwrap_or_default();
-        let resolver = SniResolver::empty(default_domain, cfg.tls.fallback_cert);
+        let resolver = SniResolver::empty();
         let mut pending = Vec::new();
 
         for s in &cfg.servers {
@@ -102,12 +99,7 @@ impl SniResolver {
     /// or unreadable pair must not take the other domains down. Returns the
     /// domains that still need a certificate (`auto` and `internal`).
     pub fn from_config_lossy(cfg: &Config) -> (Self, Vec<Server>) {
-        let default_domain = cfg
-            .servers
-            .first()
-            .map(|s| s.domain.to_ascii_lowercase())
-            .unwrap_or_default();
-        let resolver = SniResolver::empty(default_domain, cfg.tls.fallback_cert);
+        let resolver = SniResolver::empty();
         let mut pending = Vec::new();
 
         for s in &cfg.servers {
@@ -136,12 +128,8 @@ impl SniResolver {
     /// Load every cert/key pair from the explicit `pub_key`/`priv_key` fields.
     /// Kept for the unit tests.
     #[cfg(test)]
-    pub fn from_servers(servers: &[Server], fallback: bool) -> anyhow::Result<Self> {
-        let default_domain = servers
-            .first()
-            .map(|s| s.domain.to_ascii_lowercase())
-            .unwrap_or_default();
-        let resolver = SniResolver::empty(default_domain, fallback);
+    pub fn from_servers(servers: &[Server]) -> anyhow::Result<Self> {
+        let resolver = SniResolver::empty();
         for s in servers {
             resolver.load_files(&s.domain, Path::new(&s.pub_key), Path::new(&s.priv_key))?;
         }
@@ -156,18 +144,6 @@ impl SniResolver {
             source.clone()
         };
         *self.certs.write().unwrap_or_else(|e| e.into_inner()) = certs;
-
-        let default = other
-            .default_domain
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        *self
-            .default_domain
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = default;
-        self.fallback
-            .store(other.fallback.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     /// Read and parse one pair from disk, replacing any current entry.
@@ -228,28 +204,16 @@ impl SniResolver {
     /// Pick the certificate key to use for a given SNI hostname.
     ///
     /// * exact (case-insensitive) match -> that domain
-    /// * empty or unknown SNI -> the default domain, when `fallback_cert` is on
-    /// * otherwise -> `None`, i.e. no certificate is installed and the
-    ///   handshake is expected to fail
+    /// * anything else, including an empty SNI -> `None`, i.e. no certificate
+    ///   is installed and the handshake fails
     fn resolve_key(&self, sni: &str) -> Option<String> {
         let sni = sni.trim_end_matches('.').to_ascii_lowercase();
         let certs = self.certs.read().unwrap_or_else(|e| e.into_inner());
-
         if certs.contains_key(&sni) {
-            return Some(sni);
+            Some(sni)
+        } else {
+            None
         }
-        if self.fallback.load(Ordering::Relaxed) {
-            let default = self
-                .default_domain
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if certs.contains_key(&default) {
-                debug!("no certificate configured for SNI `{sni}`, using default");
-                return Some(default);
-            }
-        }
-        None
     }
 }
 
@@ -262,7 +226,7 @@ impl TlsAccept for SniResolver {
             .unwrap_or_default();
 
         let Some(domain) = self.resolve_key(&sni) else {
-            error!("no certificate available for SNI `{sni}`; TLS handshake will fail");
+            debug!("no certificate configured for SNI `{sni}`; TLS handshake fails");
             return;
         };
 
@@ -285,6 +249,24 @@ impl TlsAccept for SniResolver {
         }
         if let Err(e) = ext::ssl_use_private_key(ssl_ref, &pair.key) {
             error!("failed to set private key for `{sni}`: {e}");
+        }
+    }
+
+    /// Hand the negotiated SNI to the HTTP layer, so the proxy can refuse a
+    /// request whose `Host` does not match the name the certificate was
+    /// chosen for.
+    async fn handshake_complete_callback(
+        &self,
+        ssl: &TlsRef,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        let sni = ssl
+            .servername(ssl::NameType::HOST_NAME)
+            .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+            .unwrap_or_default();
+        if sni.is_empty() {
+            None
+        } else {
+            Some(Arc::new(Sni(sni)))
         }
     }
 }
@@ -372,7 +354,7 @@ mod tests {
 
     #[test]
     fn loads_the_test_certificate() {
-        let resolver = SniResolver::from_servers(&[test_server("test.local")], true).unwrap();
+        let resolver = SniResolver::from_servers(&[test_server("test.local")]).unwrap();
         assert!(resolver.has("test.local"));
     }
 
@@ -388,7 +370,7 @@ mod tests {
         let mut fullchain = leaf.clone();
         fullchain.extend_from_slice(&leaf); // a second cert is enough to parse
 
-        let resolver = SniResolver::empty("test.local", true);
+        let resolver = SniResolver::empty();
         resolver.install("test.local", &fullchain, &key).unwrap();
 
         assert_eq!(resolver.chain_len("test.local"), Some(1));
@@ -402,7 +384,7 @@ mod tests {
     fn an_install_without_a_certificate_is_refused() {
         let (_, key_path) = pair();
         let key = std::fs::read(key_path).unwrap();
-        let resolver = SniResolver::empty("test.local", true);
+        let resolver = SniResolver::empty();
         let err = resolver
             .install("test.local", b"", &key)
             .unwrap_err()
@@ -415,14 +397,13 @@ mod tests {
 
     #[test]
     fn domain_keys_are_lowercased() {
-        let resolver = SniResolver::from_servers(&[test_server("TEST.Local")], true).unwrap();
+        let resolver = SniResolver::from_servers(&[test_server("TEST.Local")]).unwrap();
         assert!(resolver.has("test.local"));
-        assert_eq!(*resolver.default_domain.read().unwrap(), "test.local");
     }
 
     #[test]
     fn resolve_key_matches_sni_case_insensitively() {
-        let resolver = SniResolver::from_servers(&[test_server("test.local")], true).unwrap();
+        let resolver = SniResolver::from_servers(&[test_server("test.local")]).unwrap();
         assert_eq!(
             resolver.resolve_key("test.local").as_deref(),
             Some("test.local")
@@ -434,56 +415,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_key_falls_back_to_the_default_domain() {
-        let resolver = SniResolver::from_servers(
-            &[test_server("test.local"), test_server("other.local")],
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            resolver.resolve_key("unknown.local").as_deref(),
-            Some("test.local")
-        );
-    }
-
-    /// The v0.1.0 bug: a scanner connecting by raw IP sends no SNI, and we
-    /// failed the handshake loudly. Now we hand it the default certificate.
-    #[test]
-    fn resolve_key_uses_the_default_for_empty_sni_when_fallback_is_on() {
-        let resolver = SniResolver::from_servers(&[test_server("test.local")], true).unwrap();
-        assert_eq!(resolver.resolve_key("").as_deref(), Some("test.local"));
-    }
-
-    #[test]
-    fn resolve_key_returns_none_for_empty_sni_when_fallback_is_off() {
-        let resolver = SniResolver::from_servers(&[test_server("test.local")], false).unwrap();
-        assert_eq!(resolver.resolve_key(""), None);
-    }
-
-    #[test]
-    fn resolve_key_returns_none_for_unknown_sni_when_fallback_is_off() {
-        let resolver = SniResolver::from_servers(&[test_server("test.local")], false).unwrap();
-        assert_eq!(resolver.resolve_key("unknown.local"), None);
-    }
-
-    #[test]
-    fn fallback_never_overrides_an_exact_match() {
-        let resolver = SniResolver::from_servers(
-            &[test_server("test.local"), test_server("other.local")],
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            resolver.resolve_key("other.local").as_deref(),
-            Some("other.local")
-        );
-    }
-
-    #[test]
     fn missing_cert_file_is_reported() {
         let mut server = test_server("test.local");
         server.pub_key = "does-not-exist.pem".to_string();
-        let err = SniResolver::from_servers(&[server], true)
+        let err = SniResolver::from_servers(&[server])
             .err()
             .unwrap()
             .to_string();
@@ -494,7 +429,7 @@ mod tests {
     fn missing_key_file_is_reported() {
         let mut server = test_server("test.local");
         server.priv_key = "does-not-exist.key".to_string();
-        let err = SniResolver::from_servers(&[server], true)
+        let err = SniResolver::from_servers(&[server])
             .err()
             .unwrap()
             .to_string();
@@ -506,7 +441,7 @@ mod tests {
         let bad = write_temp("bad.pem", b"not a certificate");
         let mut server = test_server("test.local");
         server.pub_key = bad.display().to_string();
-        let err = SniResolver::from_servers(&[server], true)
+        let err = SniResolver::from_servers(&[server])
             .err()
             .unwrap()
             .to_string();

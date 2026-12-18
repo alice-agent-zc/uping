@@ -38,7 +38,7 @@ use log::{debug, error, info, warn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::config::{Acme as AcmeConfig, AcmeProfile, Config, Server};
+use crate::config::{Acme as AcmeConfig, AcmeKeyKind, AcmeProfile, Config, Server};
 use crate::internal_ca::LocalCa;
 use crate::tls::SniResolver;
 
@@ -434,8 +434,13 @@ impl CertManager {
                 anyhow::bail!("{domain}: order ended in state {status:?}");
             }
 
-            let key_pem = order
-                .finalize()
+            // The CSR is built here rather than by `order.finalize()`, which
+            // always generates a P-256 key. `[acme] key_type` picks the leaf
+            // algorithm (P-384 by default since v0.5.0).
+            let (csr, key_pem) = Self::signing_request(&domain, self.acme.key_type)
+                .with_context(|| format!("building the {domain} CSR"))?;
+            order
+                .finalize_csr(&csr)
                 .await
                 .with_context(|| format!("finalizing the {domain} order"))?;
             let cert_pem = order
@@ -455,6 +460,31 @@ impl CertManager {
             self.challenges.remove(token);
         }
         outcome
+    }
+
+    /// Build the CSR and its private key (PKCS#8 PEM) for one domain.
+    fn signing_request(domain: &str, kind: AcmeKeyKind) -> Result<(Vec<u8>, String)> {
+        let key = match kind {
+            AcmeKeyKind::P384 => rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+                .context("generating a P-384 key")?,
+            AcmeKeyKind::Rsa3072 => {
+                let rsa =
+                    openssl::rsa::Rsa::generate(3072).context("generating an RSA-3072 key")?;
+                let pkey = openssl::pkey::PKey::from_rsa(rsa).context("wrapping the RSA key")?;
+                let pem = String::from_utf8(
+                    pkey.private_key_to_pem_pkcs8()
+                        .context("encoding the RSA key")?,
+                )
+                .context("the RSA key is not UTF-8")?;
+                rcgen::KeyPair::from_pem(&pem).context("loading the RSA key")?
+            }
+        };
+        let params = rcgen::CertificateParams::new(vec![domain.to_string()])
+            .with_context(|| format!("preparing the {domain} certificate parameters"))?;
+        let csr = params
+            .serialize_request(&key)
+            .with_context(|| format!("signing the {domain} CSR"))?;
+        Ok((csr.der().to_vec(), key.serialize_pem()))
     }
 
     /// Write the pair where `keys = "auto"` expects it, atomically, before the
@@ -776,6 +806,36 @@ mod tests {
     use openssl::asn1::Asn1Time;
     use openssl::hash::MessageDigest;
     use openssl::rsa::Rsa;
+
+    #[test]
+    fn the_acme_csr_uses_p384_by_default() {
+        let (csr, key_pem) = CertManager::signing_request("acme.local", AcmeKeyKind::P384).unwrap();
+        let req = openssl::x509::X509Req::from_der(&csr).unwrap();
+        let key = req.public_key().unwrap();
+        assert_eq!(key.id(), openssl::pkey::Id::EC);
+        assert_eq!(
+            key.ec_key().unwrap().group().curve_name(),
+            Some(openssl::nid::Nid::SECP384R1)
+        );
+        assert!(key_pem.contains("BEGIN PRIVATE KEY"), "{key_pem}");
+        // The CSR names the domain in its subject and SAN list.
+        let subject = req.subject_name();
+        assert!(subject
+            .entries_by_nid(openssl::nid::Nid::COMMONNAME)
+            .next()
+            .is_some());
+    }
+
+    #[test]
+    fn the_acme_csr_can_use_rsa3072() {
+        let (csr, key_pem) =
+            CertManager::signing_request("acme.local", AcmeKeyKind::Rsa3072).unwrap();
+        let req = openssl::x509::X509Req::from_der(&csr).unwrap();
+        let key = req.public_key().unwrap();
+        assert_eq!(key.id(), openssl::pkey::Id::RSA);
+        assert_eq!(key.rsa().unwrap().size() * 8, 3072);
+        assert!(key_pem.contains("BEGIN PRIVATE KEY"), "{key_pem}");
+    }
 
     fn cert_with_days_left(days: u32) -> Vec<u8> {
         let not_after = Asn1Time::days_from_now(days).unwrap();

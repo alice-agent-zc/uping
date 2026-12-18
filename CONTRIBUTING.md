@@ -123,8 +123,17 @@ table here.
 The proxy stack dropped `TlsSettings::add_cert`, so a multi-domain listener picks
 its certificate during the handshake through the `TlsAccept` callback. The
 resolver starts with no certificate installed; the callback supplies the leaf,
-chain and key. `fallback_cert` exists because scanners connect without SNI: it
-is a listener-wide choice made before a domain exists, not a per-server field.
+chain and key for an exact SNI match, and leaves the handshake to fail
+otherwise. The negotiated SNI is returned from `handshake_complete_callback`,
+which pingora stores in the session's `SslDigest` extension; the proxy reads it
+back and refuses a `Host` that differs from it with `421`.
+
+The listener keeps pingora's Mozilla-intermediate TLS settings. With the
+vendored OpenSSL 3.6.3 the default group list negotiates the hybrid
+`X25519MLKEM768` first and still offers P-384/P-521; TLS 1.2 is accepted for
+older clients. No advisory requires TLS 1.3-only, so the minimum stays 1.2.
+`openssl s_client -groups P-384` and `-groups X25519MLKEM768` are the two
+checks used to confirm it.
 
 ### ACME
 
@@ -171,8 +180,8 @@ unresolved address. A down backend is answered with a static `503` page and
 ### Config swap
 
 The `SIGHUP` handler re-reads the same file and validates the whole candidate
-before touching live state. Routes, limits, health, `[tls] fallback_cert`, manual
-certificates and listener domain sets are applied live. `[listen]`,
+before touching live state. Routes, limits, health, manual certificates and
+listener domain sets are applied live. `[listen]`,
 `https_listen`/`https_listen6`, `[[stream]]`, `[acme]` and `[internal]`
 require a restart and are reported as such.
 
@@ -205,7 +214,8 @@ like any other listener.
 Generation is in-process through the `openssl` crate — the same libcrypto the
 proxy already uses for TLS. No shell command, no `step-ca`, no `certbot`, no
 ACME client. `PKey::generate_ed25519` is the default; `EcKey::generate` covers
-P-256 and `Rsa::generate` RSA-2048. An `X509Builder` sets CN plus the configured
+P-256 and P-384, and `Rsa::generate` RSA-2048. The default since v0.5.0 is
+P-384 signed with SHA-384. An `X509Builder` sets CN plus the configured
 identity fields (O, OU, C, ST, L, emailAddress — omitted when empty), the SAN
 list, critical Basic Constraints (`CA:TRUE, pathlen:1` root, `pathlen:0`
 intermediate, `CA:FALSE` leaf), Key Usage, the `serverAuth` EKU on leaves, and
@@ -392,7 +402,7 @@ docker run --rm -v "$PWD/target/debian:/debs:ro" ubuntu:24.04 sh -euc '
     runuser -u uping -- /usr/bin/uping /etc/uping/config.toml &
     sleep 2
     code=$(curl -sS --resolve localhost:8443:127.0.0.1 \
-        --cacert /var/lib/uping/internal/ca/root.crt \
+        --cacert /var/lib/uping/certs/internal/ca/root.crt \
         -o /dev/null -w "%{http_code}" https://localhost:8443/)
     test "$code" = 502'
 ```
@@ -408,8 +418,8 @@ Publishing is tag-driven. A tag names the exact commit that becomes the
 release, so the asset and the crate cannot drift from the source:
 
 ```sh
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 Two workflows run on `v*` tags:

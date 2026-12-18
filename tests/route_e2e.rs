@@ -59,7 +59,6 @@ fn config(dir: &Path, http: u16, https: u16, backends: [u16; 3], static_root: &P
     // mistaken for another domain's route.
     format!(
         "[listen]\nipv4 = \"127.0.0.1\"\nhttp = {http}\nhttps = {https}\n\
-         [tls]\nfallback_cert = true\n\
          [[server]]\ndomain = \"route.local\"\nkeys = \"manual\"\n\
          pub_key = \"{}\"\npriv_key = \"{}\"\nupstream = \"127.0.0.1:{catch_all}\"\n\
          routes = [\n\
